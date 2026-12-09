@@ -60,7 +60,12 @@ type Minifier struct {
 	KeepEndTags             bool
 	KeepQuotes              bool
 	KeepWhitespace          bool
-	TemplateDelims          [2]string
+	// KeepDefaultAttrValsInCSS keeps default attribute values (such as type=text
+	// on input) that are referenced by an attribute selector in a <style> element
+	// of the same document, e.g. input[type=text]. Default attribute values that
+	// are not referenced by CSS are still omitted.
+	KeepDefaultAttrValsInCSS bool
+	TemplateDelims           [2]string
 }
 
 // Minify minifies HTML data, it reads from r and writes to w.
@@ -81,6 +86,18 @@ func (o *Minifier) Minify(m *minify.M, w io.Writer, r io.Reader, _ map[string]st
 
 	omitSpace := true // if true the next leading space is omitted
 	inPre, inTemplate := false, false
+
+	var cssAttrRefs map[string]map[string]struct{}
+	if o.KeepDefaultAttrValsInCSS {
+		// buffer the document so that <style> elements appearing after the
+		// elements they select are taken into account
+		data, err := io.ReadAll(r)
+		if err != nil {
+			return err
+		}
+		cssAttrRefs = cssAttrSelectorRefs(data)
+		r = bytes.NewReader(data)
+	}
 
 	attrMinifyBuffer := buffer.NewWriter(make([]byte, 0, 64))
 	attrByteBuffer := make([]byte, 0, 64)
@@ -456,7 +473,9 @@ func (o *Minifier) Minify(m *minify.M, w io.Writer, r io.Reader, _ map[string]st
 							attr.Hash == Shape && parse.EqualFold(val, rectBytes) ||
 							attr.Hash == Span && bytes.Equal(val, oneBytes) ||
 							attr.Hash == Media && t.Hash == Style && parse.EqualFold(val, allBytes)) {
-							continue
+							if cssAttrRefs == nil || !hasCSSAttrRef(cssAttrRefs, attr.Hash.Bytes(), val) {
+								continue
+							}
 						}
 
 						if attr.Hash == Style {

@@ -289,6 +289,99 @@ func TestHTMLKeepSpecialComments(t *testing.T) {
 	}
 }
 
+func TestHTMLKeepDefaultAttrValsInCSS(t *testing.T) {
+	htmlTests := []struct {
+		html     string
+		expected string
+	}{
+		// style element before the element it selects
+		{`<style>.settings input[type=text]{width:150px}</style><div class=settings><input type=text></div>`, `<style>.settings input[type=text]{width:150px}</style><div class=settings><input type=text></div>`},
+		// style element after the element it selects
+		{`<div class=settings><input type=text></div><style>.settings input[type=text]{width:150px}</style>`, `<div class=settings><input type=text></div><style>.settings input[type=text]{width:150px}</style>`},
+		// quoted attribute selector
+		{`<style>.settings input[type="text"]{width:150px}</style><input type=text>`, `<style>.settings input[type=text]{width:150px}</style><input type=text>`},
+		{`<style>.settings input[type='text']{width:150px}</style><input type=text>`, `<style>.settings input[type=text]{width:150px}</style><input type=text>`},
+		// attribute selector nested in @media
+		{`<style>@media screen{.settings input[type=text]{width:150px}}</style><input type=text>`, `<style>@media screen{.settings input[type=text]{width:150px}}</style><input type=text>`},
+		// case-insensitive tag, selector name and value
+		{`<STYLE>INPUT[TYPE=TEXT]{width:150px}</STYLE><input type=text>`, `<style>input[TYPE=TEXT]{width:150px}</style><input type=text>`},
+		// whitespace inside the attribute selector
+		{`<style>input[ type = "text" ]{width:150px}</style><input type=text>`, `<style>input[type=text]{width:150px}</style><input type=text>`},
+		// no matching style: type=text is still omitted
+		{`<style>.settings input{width:150px}</style><input type=text>`, `<style>.settings input{width:150px}</style><input>`},
+		{`<style>.settings input[type=search]{width:150px}</style><input type=text>`, `<style>.settings input[type=search]{width:150px}</style><input>`},
+		{`<input type=text>`, `<input>`},
+		// unreferenced default attribute values are still omitted
+		{`<style>input[type=text]{width:150px}</style><form method=get><input type=text></form>`, `<style>input[type=text]{width:150px}</style><form><input type=text></form>`},
+		{`<style>input[type=text]{width:150px}</style><button type=submit>go</button>`, `<style>input[type=text]{width:150px}</style><button>go</button>`},
+		// referenced default attribute values other than type=text are kept
+		{`<style>form[method=get]{margin:0}</style><form method=get><input type=text></form>`, `<style>form[method=get]{margin:0}</style><form method=get><input></form>`},
+		// attribute selector inside a CSS comment or string does not count, but a real selector does
+		{`<style>/* [type=text] */ input[type=text]{width:150px}</style><input type=text>`, `<style>input[type=text]{width:150px}</style><input type=text>`},
+		// malformed CSS does not break minification
+		{`<style>input[type=text</style><input type=text>`, `<style>input[type=text</style><input>`},
+		{`<style></style><input type=text>`, `<input>`},
+	}
+
+	m := minify.New()
+	m.AddFunc("text/css", css.Minify)
+	htmlMinifier := &Minifier{KeepDefaultAttrValsInCSS: true}
+	for _, tt := range htmlTests {
+		t.Run(tt.html, func(t *testing.T) {
+			r := bytes.NewBufferString(tt.html)
+			w := &bytes.Buffer{}
+			err := htmlMinifier.Minify(m, w, r, nil)
+			test.Minify(t, tt.html, err, w.String(), tt.expected)
+		})
+	}
+}
+
+func TestHTMLKeepDefaultAttrValsInCSSDisabled(t *testing.T) {
+	// the default mode remains byte-compatible: type=text is omitted even when a
+	// same-page style references it
+	htmlTests := []struct {
+		html     string
+		expected string
+	}{
+		{`<style>.settings input[type=text]{width:150px}</style><div class=settings><input type=text></div>`, `<style>.settings input[type=text]{width:150px}</style><div class=settings><input></div>`},
+		{`<form method=get><input type=text></form>`, `<form><input></form>`},
+	}
+
+	m := minify.New()
+	m.AddFunc("text/css", css.Minify)
+	htmlMinifier := &Minifier{}
+	for _, tt := range htmlTests {
+		t.Run(tt.html, func(t *testing.T) {
+			r := bytes.NewBufferString(tt.html)
+			w := &bytes.Buffer{}
+			err := htmlMinifier.Minify(m, w, r, nil)
+			test.Minify(t, tt.html, err, w.String(), tt.expected)
+		})
+	}
+}
+
+// oneByteReader returns at most one byte per Read call.
+type oneByteReader struct {
+	r io.Reader
+}
+
+func (r oneByteReader) Read(p []byte) (int, error) {
+	return r.r.Read(p[:1])
+}
+
+func TestHTMLKeepDefaultAttrValsInCSSChunked(t *testing.T) {
+	// single-byte chunked input must give the same result
+	in := `<style>.settings input[type=text]{width:150px}</style><form method=get><div class=settings><input type=text></div></form>`
+	expected := `<style>.settings input[type=text]{width:150px}</style><form><div class=settings><input type=text></div></form>`
+
+	m := minify.New()
+	m.AddFunc("text/css", css.Minify)
+	htmlMinifier := &Minifier{KeepDefaultAttrValsInCSS: true}
+	w := &bytes.Buffer{}
+	err := htmlMinifier.Minify(m, w, oneByteReader{strings.NewReader(in)}, nil)
+	test.Minify(t, in, err, w.String(), expected)
+}
+
 func TestHTMLKeepWhitespace(t *testing.T) {
 	htmlTests := []struct {
 		html     string
@@ -622,4 +715,68 @@ func ExampleMinify_writer() {
 	w.Write([]byte("<html><body><h1>Example</h1></body></html>"))
 	w.Close()
 	// Output: <h1>Example</h1>
+}
+
+// cssRefsBenchmarkSampleSize is the exact size of the benchmark document: a head
+// with a <style> element referencing input[type=text], followed by 1000
+// input/form groups.
+const cssRefsBenchmarkSampleSize = 111834
+
+// cssRefsBenchmarkMaxOutput is the maximum allowed minified size of the sample
+// document when KeepDefaultAttrValsInCSS is enabled.
+const cssRefsBenchmarkMaxOutput = 92000
+
+func cssRefsBenchmarkSample() []byte {
+	group := "<div class=settings><form method=\"get\" action=\"/search\"> <input type=\"text\" name=\"q\" value=\"\"> </form></div>\n"
+	prefix := "<!doctype html><html><head><title>t</title><style>.settings input[type=text]{width:150px}"
+	suffix := "</style></head><body>" + strings.Repeat(group, 1000) + "</body></html>"
+	// pad the stylesheet with an inert rule so the sample is exactly
+	// cssRefsBenchmarkSampleSize bytes
+	pad := cssRefsBenchmarkSampleSize - len(prefix) - len(suffix)
+	if pad < len(".f{width:1px}") {
+		panic("benchmark sample padding too small")
+	}
+	sample := prefix + ".f" + strings.Repeat("a", pad-len(".f{width:1px}")) + "{width:1px}" + suffix
+	if len(sample) != cssRefsBenchmarkSampleSize {
+		panic("benchmark sample has wrong size")
+	}
+	return []byte(sample)
+}
+
+func BenchmarkKeepDefaultAttrValsInCSS(b *testing.B) {
+	sample := cssRefsBenchmarkSample()
+	m := minify.New()
+	m.AddFunc("text/css", css.Minify)
+	htmlMinifier := &Minifier{KeepDefaultAttrValsInCSS: true}
+
+	w := &bytes.Buffer{}
+	if err := htmlMinifier.Minify(m, w, bytes.NewReader(sample), nil); err != nil {
+		b.Fatal(err)
+	}
+	if cssRefsBenchmarkMaxOutput < w.Len() {
+		b.Fatalf("minified output is %d bytes, want at most %d", w.Len(), cssRefsBenchmarkMaxOutput)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if err := htmlMinifier.Minify(m, io.Discard, bytes.NewReader(sample), nil); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkDefaultAttrVals(b *testing.B) {
+	sample := cssRefsBenchmarkSample()
+	m := minify.New()
+	m.AddFunc("text/css", css.Minify)
+	htmlMinifier := &Minifier{}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if err := htmlMinifier.Minify(m, io.Discard, bytes.NewReader(sample), nil); err != nil {
+			b.Fatal(err)
+		}
+	}
 }
